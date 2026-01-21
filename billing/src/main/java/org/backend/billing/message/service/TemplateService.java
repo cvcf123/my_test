@@ -1,7 +1,5 @@
 package org.backend.billing.message.service;
 
-
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -11,92 +9,104 @@ import org.backend.billing.common.exception.ErrorCode;
 import org.backend.billing.message.dto.request.TemplateCreateRequest;
 import org.backend.billing.message.dto.request.TemplatePreviewRequest;
 import org.backend.billing.message.dto.request.TemplateUpdateRequest;
-import org.backend.billing.message.service.InMemoryStores.Channel;
-import org.backend.billing.message.service.InMemoryStores.Template;
+import org.backend.billing.message.entity.Channel;
+import org.backend.billing.message.entity.TemplateEntity;
+import org.backend.billing.message.repository.TemplateRepository;
 import org.springframework.stereotype.Service;
-
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class TemplateService {
 
-    private final InMemoryStores stores;
+    private final TemplateRepository templateRepository;
 
-    public TemplateService(InMemoryStores stores) {
-        this.stores = stores;
+    public TemplateService(TemplateRepository templateRepository) {
+        this.templateRepository = templateRepository;
     }
 
-    public Template create(TemplateCreateRequest req) {
+    @Transactional
+    public InMemoryStores.Template create(TemplateCreateRequest req) {
         Channel ch = parseChannel(req.channel());
-        Long id = stores.templateSeq.incrementAndGet();
-        LocalDateTime now = LocalDateTime.now();
 
-        Template t = new Template(
-                id,
-                req.name(),
-                ch,
-                req.subjectTemplate(),
-                req.bodyTemplate(),
-                Optional.ofNullable(req.allowedVariables()).orElse(List.of()),
-                1,
-                now,
-                now
-        );
-        stores.templates.put(id, t);
-        return t;
+        TemplateEntity e = new TemplateEntity();
+        e.setName(req.name());
+        e.setChannel(ch);
+        e.setSubjectTemplate(req.subjectTemplate());
+        e.setBodyTemplate(req.bodyTemplate());
+        e.setAllowedVariables(Optional.ofNullable(req.allowedVariables()).orElse(List.of()));
+        e.setVersion(1);
+
+        TemplateEntity saved = templateRepository.save(e);
+        return toRecord(saved);
     }
 
-    public Template update(TemplateUpdateRequest req) {
-        Template old = stores.templates.get(req.templateId());
-        if (old == null) throw new ApiException(ErrorCode.NOT_FOUND, "template not found: " + req.templateId());
+    @Transactional
+    public InMemoryStores.Template update(TemplateUpdateRequest req) {
+        TemplateEntity e = templateRepository.findById(req.templateId())
+                .orElseThrow(() -> new ApiException(ErrorCode.NOT_FOUND, "template not found: " + req.templateId()));
 
-        Template updated = new Template(
-                old.id(),
-                req.name() != null ? req.name() : old.name(),
-                old.channel(),
-                req.subjectTemplate() != null ? req.subjectTemplate() : old.subjectTemplate(),
-                req.bodyTemplate() != null ? req.bodyTemplate() : old.bodyTemplate(),
-                req.allowedVariables() != null ? req.allowedVariables() : old.allowedVariables(),
-                old.version() + 1,
-                old.createdAt(),
-                LocalDateTime.now()
-        );
-        stores.templates.put(updated.id(), updated);
-        return updated;
+        if (req.name() != null) e.setName(req.name());
+        if (req.subjectTemplate() != null) e.setSubjectTemplate(req.subjectTemplate());
+        if (req.bodyTemplate() != null) e.setBodyTemplate(req.bodyTemplate());
+        if (req.allowedVariables() != null) e.setAllowedVariables(req.allowedVariables());
+
+        e.setVersion(e.getVersion() + 1);
+
+        // dirty checking으로 자동 반영(Transactional)
+        return toRecord(e);
     }
 
+    @Transactional
     public void delete(Long templateId) {
-        if (stores.templates.remove(templateId) == null) {
+        if (!templateRepository.existsById(templateId)) {
             throw new ApiException(ErrorCode.NOT_FOUND, "template not found: " + templateId);
         }
+        templateRepository.deleteById(templateId);
     }
 
+    @Transactional(readOnly = true)
     public Map<String, String> preview(TemplatePreviewRequest req) {
-        Template t = stores.templates.get(req.templateId());
-        if (t == null) throw new ApiException(ErrorCode.NOT_FOUND, "template not found: " + req.templateId());
+        TemplateEntity e = templateRepository.findById(req.templateId())
+                .orElseThrow(() -> new ApiException(ErrorCode.NOT_FOUND, "template not found: " + req.templateId()));
 
+        List<String> allowed = e.getAllowedVariables();
         Map<String, String> vars = Optional.ofNullable(req.variables()).orElse(Map.of());
-        validateVariables(t.allowedVariables(), vars);
+        validateVariables(allowed, vars);
 
-        String subject = t.subjectTemplate() == null ? null : apply(t.subjectTemplate(), vars);
-        String body = apply(t.bodyTemplate(), vars);
+        String subject = e.getSubjectTemplate() == null ? null : apply(e.getSubjectTemplate(), vars);
+        String body = apply(e.getBodyTemplate(), vars);
 
         return Map.of(
-                "templateId", String.valueOf(t.id()),
-                "version", String.valueOf(t.version()),
+                "templateId", String.valueOf(e.getId()),
+                "version", String.valueOf(e.getVersion()),
                 "subject", subject == null ? "" : subject,
                 "body", body
         );
     }
 
+    private InMemoryStores.Template toRecord(TemplateEntity e) {
+        // entity(Channel) -> InMemoryStores.Channel 변환
+        InMemoryStores.Channel ch = InMemoryStores.Channel.valueOf(e.getChannel().name());
+
+        return new InMemoryStores.Template(
+                e.getId(),
+                e.getName(),
+                ch,
+                e.getSubjectTemplate(),
+                e.getBodyTemplate(),
+                e.getAllowedVariables(),
+                e.getVersion(),
+                e.getCreatedAt(),
+                e.getUpdatedAt()
+        );
+    }
+
     private void validateVariables(List<String> allowed, Map<String, String> vars) {
-        // 허용 변수 외 들어오면 실패
         for (String k : vars.keySet()) {
             if (!allowed.contains(k)) {
                 throw new ApiException(ErrorCode.BAD_REQUEST, "not allowed variable: " + k);
             }
         }
-        // 누락 변수 체크(템플릿에 {x}가 있는 경우)
-        // 간단히: allowed 변수가 있는데 값이 없으면 실패로 처리(요구사항 반영)
         for (String k : allowed) {
             if (!vars.containsKey(k)) {
                 throw new ApiException(ErrorCode.BAD_REQUEST, "missing variable: " + k);

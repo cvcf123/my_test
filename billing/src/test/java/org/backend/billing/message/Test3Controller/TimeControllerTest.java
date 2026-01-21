@@ -1,6 +1,7 @@
 package org.backend.billing.message.Test3Controller;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -27,181 +28,137 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.result.MockMvcResultHandlers;
 
 @WebMvcTest(TimeController.class)
-@AutoConfigureMockMvc(addFilters = false) // Security 있으면 우선 필터 비활성화
+@AutoConfigureMockMvc(addFilters = false)
 class TimeControllerTest {
 
-    @Autowired
-    MockMvc mockMvc;
+    @Autowired MockMvc mockMvc;
 
-    @MockitoBean
-    TimeService timeService;
+    @MockitoBean TimeService timeService;
+    @MockitoBean MessageService messageService;
 
-    @MockitoBean
-    MessageService messageService;
-
-    // 1) GET /messages/time/dnd
     @Test
-    @DisplayName("GET /messages/time/dnd - DND 설정 조회")
+    @DisplayName("GET /messages/time/users/{userId}/dnd - DND 설정 조회")
     void getDnd() throws Exception {
-        when(timeService.get()).thenReturn(Map.of(
+        when(timeService.get(10L)).thenReturn(Map.of(
+                "userId", 10L,
                 "startTime", "22:00",
                 "endTime", "08:00",
                 "enabled", true
         ));
 
-        mockMvc.perform(get("/messages/time/dnd"))
+        mockMvc.perform(get("/messages/time/users/{userId}/dnd", 10L))
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 
-        verify(timeService).get();
+        verify(timeService).get(10L);
         verifyNoInteractions(messageService);
     }
 
-    // 2) PUT /messages/time/dnd
     @Test
-    @DisplayName("PUT /messages/time/dnd - DND 설정 업데이트")
+    @DisplayName("PUT /messages/time/users/{userId}/dnd - 유저 DND 설정 업데이트")
     void updateDnd() throws Exception {
-        when(timeService.update(any(TimeUpdateRequest.class)))
+        when(timeService.update(eq(10L), any(TimeUpdateRequest.class)))
                 .thenReturn(Map.of("updated", true));
 
         String body = """
             { "startTime": "22:00", "endTime": "08:00", "enabled": true }
             """;
 
-        mockMvc.perform(put("/messages/time/dnd")
+        mockMvc.perform(put("/messages/time/users/{userId}/dnd", 10L)
                         .contentType(APPLICATION_JSON)
                         .content(body))
+                .andDo(MockMvcResultHandlers.print()) // ✅ 500 원인 콘솔 출력
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 
-        verify(timeService).update(any(TimeUpdateRequest.class));
+        verify(timeService).update(eq(10L), any(TimeUpdateRequest.class));
         verifyNoInteractions(messageService);
     }
 
-    // 3) POST /messages/time/dnd/enable
     @Test
-    @DisplayName("POST /messages/time/dnd/enable - DND ON")
+    @DisplayName("POST /messages/time/users/{userId}/dnd/enable - DND ON")
     void enable() throws Exception {
-        when(timeService.enable()).thenReturn(Map.of("enabled", true));
+        when(timeService.enable(10L)).thenReturn(Map.of("enabled", true));
 
-        mockMvc.perform(post("/messages/time/dnd/enable"))
+        mockMvc.perform(post("/messages/time/users/{userId}/dnd/enable", 10L))
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 
-        verify(timeService).enable();
+        verify(timeService).enable(10L);
         verifyNoInteractions(messageService);
     }
 
-    // 4) POST /messages/time/dnd/disable
     @Test
-    @DisplayName("POST /messages/time/dnd/disable - DND OFF")
+    @DisplayName("POST /messages/time/users/{userId}/dnd/disable - DND OFF")
     void disable() throws Exception {
-        when(timeService.disable()).thenReturn(Map.of("enabled", false));
+        when(timeService.disable(10L)).thenReturn(Map.of("enabled", false));
 
-        mockMvc.perform(post("/messages/time/dnd/disable"))
+        mockMvc.perform(post("/messages/time/users/{userId}/dnd/disable", 10L))
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 
-        verify(timeService).disable();
+        verify(timeService).disable(10L);
         verifyNoInteractions(messageService);
     }
 
-    // 5) GET /messages/time/dnd/queue
     @Test
-    @DisplayName("GET /messages/time/dnd/queue - DND 큐 상태 조회")
+    @DisplayName("GET /messages/time/users/{userId}/dnd/queue - QUEUED 건수")
     void queueStatus() throws Exception {
-        when(timeService.queueStatus()).thenReturn(Map.of("queuedCount", 2));
+        when(messageService.queueStatusByUser(10L)).thenReturn(Map.of("queuedCount", 2));
 
-        mockMvc.perform(get("/messages/time/dnd/queue"))
+        mockMvc.perform(get("/messages/time/users/{userId}/dnd/queue", 10L))
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 
-        verify(timeService).queueStatus();
-        verifyNoInteractions(messageService);
+        verify(messageService).queueStatusByUser(10L);
+        verifyNoInteractions(timeService);
     }
 
-    // 6) POST /messages/time/dnd/release-and-flush
     @Test
-    @DisplayName("POST /messages/time/dnd/release-and-flush - DND OFF 후 flush")
+    @DisplayName("POST /messages/time/users/{userId}/dnd/release-and-flush - disable 후 flush")
     void releaseAndFlush() throws Exception {
-        when(timeService.disable()).thenReturn(Map.of("enabled", false));
-        when(messageService.flushDndQueue()).thenReturn(Map.of("flushed", 3));
+        when(timeService.disable(10L)).thenReturn(Map.of("enabled", false));
+        when(messageService.flushQueuedByUser(10L)).thenReturn(Map.of("flushed", 3));
 
-        mockMvc.perform(post("/messages/time/dnd/release-and-flush"))
+        mockMvc.perform(post("/messages/time/users/{userId}/dnd/release-and-flush", 10L))
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 
-        // 순서까지 검증(disable 먼저, flush 나중)
-        var inOrder = inOrder(timeService, messageService);
-        inOrder.verify(timeService).disable();
-        inOrder.verify(messageService).flushDndQueue();
+        var order = inOrder(timeService, messageService);
+        order.verify(timeService).disable(10L);
+        order.verify(messageService).flushQueuedByUser(10L);
     }
 
-    // 7) POST /messages/time/dnd/flush - DND 활성일 때 (flush 막고 안내 메시지)
     @Test
-    @DisplayName("POST /messages/time/dnd/flush - DND active면 flush 하지 않고 안내")
+    @DisplayName("POST /messages/time/users/{userId}/dnd/flush - DND active면 안내")
     void flushOnly_whenDndActive() throws Exception {
-        when(timeService.isDndNow()).thenReturn(true);
-        when(timeService.queueStatus()).thenReturn(Map.of("queuedCount", 5));
+        when(timeService.isDndNow(10L)).thenReturn(true);
+        when(messageService.queueStatusByUser(10L)).thenReturn(Map.of("queuedCount", 5));
 
-        mockMvc.perform(post("/messages/time/dnd/flush"))
+        mockMvc.perform(post("/messages/time/users/{userId}/dnd/flush", 10L))
                 .andExpect(status().isOk())
-                .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON))
-                // ApiResponse 구조가 data로 감싸져있다는 가정 하에 핵심 필드만 확인
                 .andExpect(jsonPath("$.data.flushed").value(0))
                 .andExpect(jsonPath("$.data.queuedLeft").value(5));
 
-        verify(timeService).isDndNow();
-        verify(timeService).queueStatus();
-        verifyNoInteractions(messageService); // ✅ flush 호출되면 안 됨
+        verify(timeService).isDndNow(10L);
+        verify(messageService).queueStatusByUser(10L);
+        verify(messageService, never()).flushQueuedByUser(10L);
     }
 
-    // 8) POST /messages/time/dnd/flush - DND 비활성일 때 (flush 수행)
     @Test
-    @DisplayName("POST /messages/time/dnd/flush - DND inactive면 flush 수행")
+    @DisplayName("POST /messages/time/users/{userId}/dnd/flush - DND inactive면 flush 수행")
     void flushOnly_whenDndInactive() throws Exception {
-        when(timeService.isDndNow()).thenReturn(false);
-        when(messageService.flushDndQueue()).thenReturn(Map.of("flushed", 2));
+        when(timeService.isDndNow(10L)).thenReturn(false);
+        when(messageService.flushQueuedByUser(10L)).thenReturn(Map.of("flushed", 2));
 
-        mockMvc.perform(post("/messages/time/dnd/flush"))
+        mockMvc.perform(post("/messages/time/users/{userId}/dnd/flush", 10L))
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 
-        verify(timeService).isDndNow();
-        verify(messageService).flushDndQueue();
-        verify(timeService, never()).queueStatus();
-    }
-
-    // 9) GET /messages/time/dnd/verify-block
-    @Test
-    @DisplayName("GET /messages/time/dnd/verify-block - dndNow=true이면 sendingBlocked=true")
-    void verifyBlock_whenDndNowTrue() throws Exception {
-        when(timeService.isDndNow()).thenReturn(true);
-
-        mockMvc.perform(get("/messages/time/dnd/verify-block"))
-                .andExpect(status().isOk())
-                .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON))
-                .andExpect(jsonPath("$.data.dndNow").value(true))
-                .andExpect(jsonPath("$.data.sendingBlocked").value(true));
-
-        verify(timeService).isDndNow();
-        verifyNoInteractions(messageService);
-    }
-
-    @Test
-    @DisplayName("GET /messages/time/dnd/verify-block - dndNow=false이면 sendingBlocked=false")
-    void verifyBlock_whenDndNowFalse() throws Exception {
-        when(timeService.isDndNow()).thenReturn(false);
-
-        mockMvc.perform(get("/messages/time/dnd/verify-block"))
-                .andExpect(status().isOk())
-                .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON))
-                .andExpect(jsonPath("$.data.dndNow").value(false))
-                .andExpect(jsonPath("$.data.sendingBlocked").value(false));
-
-        verify(timeService).isDndNow();
-        verifyNoInteractions(messageService);
+        verify(timeService).isDndNow(10L);
+        verify(messageService).flushQueuedByUser(10L);
     }
 }

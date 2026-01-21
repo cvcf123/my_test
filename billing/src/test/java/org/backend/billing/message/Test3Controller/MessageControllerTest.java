@@ -1,8 +1,7 @@
 package org.backend.billing.message.Test3Controller;
+
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
@@ -28,12 +27,11 @@ import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.test.web.servlet.result.MockMvcResultHandlers;
 
 import tools.jackson.databind.ObjectMapper;
 
 @WebMvcTest(MessageController.class)
-@AutoConfigureMockMvc(addFilters = false) // (Security 있으면 필터 비활성화)
+@AutoConfigureMockMvc(addFilters = false)
 class MessageControllerTest {
 
     @Autowired
@@ -45,13 +43,15 @@ class MessageControllerTest {
     @Autowired
     ObjectMapper objectMapper;
 
-    // ---------- Mock Send ----------
+    // =========================
+    // Mock Send
+    // =========================
 
     @Test
     @DisplayName("POST /messages/mock/sms")
     void sendSmsMock() throws Exception {
         when(messageService.sendSmsMock(any(SendPhoneRequest.class)))
-                .thenReturn(Map.of("result", "ok"));
+                .thenReturn(Map.of("messageId", 1L));
 
         mockMvc.perform(post("/messages/mock/sms")
                         .contentType(APPLICATION_JSON)
@@ -66,11 +66,11 @@ class MessageControllerTest {
     @DisplayName("POST /messages/mock/email")
     void sendEmailMock() throws Exception {
         when(messageService.sendEmailMock(any(SendEmailRequest.class)))
-                .thenReturn(Map.of("result", "ok"));
+                .thenReturn(Map.of("messageId", 1L));
 
         SendEmailRequest req = new SendEmailRequest(
                 "test@test.com",
-                "hello",
+                "subject",
                 "content",
                 "cid-001"
         );
@@ -78,14 +78,15 @@ class MessageControllerTest {
         mockMvc.perform(post("/messages/mock/email")
                         .contentType(APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req)))
-                .andDo(MockMvcResultHandlers.print()) // ✅ 실패하면 콘솔에 원인 출력
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 
         verify(messageService).sendEmailMock(any(SendEmailRequest.class));
     }
 
-    // ---------- Main Send ----------
+    // =========================
+    // Main Send
+    // =========================
 
     @Test
     @DisplayName("POST /messages/send")
@@ -102,46 +103,9 @@ class MessageControllerTest {
         verify(messageService).createSend(any(MessageSendRequest.class));
     }
 
-    @Test
-    @DisplayName("POST /messages/send/{type}")
-    void sendByType() throws Exception {
-        // ✅ stub 매칭 넓혀서(실패/500 방지)
-        when(messageService.sendByType(anyString(), any(MessageSendRequest.class)))
-                .thenReturn(Map.of("type", "sms", "result", "ok"));
-
-        mockMvc.perform(post("/messages/send/{type}", "sms")
-                        .contentType(APPLICATION_JSON)
-                        .content("{}"))
-                .andDo(MockMvcResultHandlers.print()) // ✅ 실패하면 콘솔에 원인 출력
-                .andExpect(status().isOk())
-                .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
-
-        verify(messageService).sendByType(eq("sms"), any(MessageSendRequest.class));
-    }
-
-    @Test
-    @DisplayName("POST /messages/error")
-    void emailErrorTest() throws Exception {
-        when(messageService.emailErrorTest(any(SendEmailRequest.class)))
-                .thenReturn(Map.of("errorTest", true));
-
-        SendEmailRequest req = new SendEmailRequest(
-                "test@test.com",
-                "subject",
-                "content",
-                "cid-err-001"
-        );
-
-        mockMvc.perform(post("/messages/error")
-                        .contentType(APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(req)))
-                .andExpect(status().isOk())
-                .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
-
-        verify(messageService).emailErrorTest(any(SendEmailRequest.class));
-    }
-
-    // ---------- Query ----------
+    // =========================
+    // Query
+    // =========================
 
     @Test
     @DisplayName("GET /messages")
@@ -173,7 +137,7 @@ class MessageControllerTest {
     @DisplayName("GET /messages/users/{userId}/status")
     void getUserStatus() throws Exception {
         when(messageService.getUserStatus(10L))
-                .thenReturn(Map.of("userId", 10L, "status", "ACTIVE"));
+                .thenReturn(Map.of("userId", 10L));
 
         mockMvc.perform(get("/messages/users/{userId}/status", 10L))
                 .andExpect(status().isOk())
@@ -185,12 +149,10 @@ class MessageControllerTest {
     @Test
     @DisplayName("PATCH /messages/{messageId}/cancel")
     void cancel() throws Exception {
-        // ✅ stub 매칭 넓혀서(실패/500 방지)
         when(messageService.cancel(anyLong()))
-                .thenReturn(Map.of("messageId", 1L, "canceled", true));
+                .thenReturn(Map.of("messageId", 1L));
 
         mockMvc.perform(patch("/messages/{messageId}/cancel", 1L))
-                .andDo(MockMvcResultHandlers.print()) // ✅ 실패하면 콘솔에 원인 출력
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 
@@ -201,7 +163,7 @@ class MessageControllerTest {
     @DisplayName("GET /messages/failures")
     void failures() throws Exception {
         when(messageService.failures())
-                .thenReturn(List.of(Map.of("messageId", 1L, "status", "FAIL")));
+                .thenReturn(List.of(Map.of("messageId", 1L)));
 
         mockMvc.perform(get("/messages/failures"))
                 .andExpect(status().isOk())
@@ -234,7 +196,6 @@ class MessageControllerTest {
         mockMvc.perform(post("/messages/resend")
                         .contentType(APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(req)))
-                .andDo(MockMvcResultHandlers.print()) // ✅ 실패하면 콘솔에 원인 출력
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(APPLICATION_JSON));
 

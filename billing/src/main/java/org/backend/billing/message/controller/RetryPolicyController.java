@@ -1,5 +1,5 @@
 package org.backend.billing.message.controller;
-
+/*
 import java.util.Map;
 
 import org.backend.billing.common.ApiResponse;
@@ -46,4 +46,33 @@ public class RetryPolicyController {
             Double backoffMultiplier,
             Double emailFailRate
     ) {}
+}
+*/
+
+import java.util.Map;
+
+import org.backend.billing.common.ApiResponse;
+import org.backend.billing.message.dto.request.RetryPolicyUpdateRequest;
+import org.backend.billing.message.service.RetryPolicyService;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/messages/retry-policy")
+public class RetryPolicyController {
+
+    private final RetryPolicyService retryPolicyService;
+
+    public RetryPolicyController(RetryPolicyService retryPolicyService) {
+        this.retryPolicyService = retryPolicyService;
+    }
+
+    @GetMapping
+    public ApiResponse<Map<String, Object>> getPolicy() {
+        return ApiResponse.ok(retryPolicyService.get());
+    }
+
+    @PatchMapping
+    public ApiResponse<Map<String, Object>> updatePolicy(@RequestBody RetryPolicyUpdateRequest req) {
+        return ApiResponse.ok(retryPolicyService.update(req));
+    }
 }

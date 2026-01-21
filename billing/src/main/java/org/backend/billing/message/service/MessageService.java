@@ -1,13 +1,10 @@
 package org.backend.billing.message.service;
 
-import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.TimeUnit;
 
 import org.backend.billing.common.exception.ApiException;
 import org.backend.billing.common.exception.ErrorCode;
@@ -16,251 +13,441 @@ import org.backend.billing.message.dto.request.ResendRequest;
 import org.backend.billing.message.dto.request.SendEmailRequest;
 import org.backend.billing.message.dto.request.SendPhoneRequest;
 import org.backend.billing.message.dto.request.TemplatePreviewRequest;
-import org.backend.billing.message.service.InMemoryStores.Attempt;
-import org.backend.billing.message.service.InMemoryStores.Channel;
-import org.backend.billing.message.service.InMemoryStores.Message;
-import org.backend.billing.message.service.InMemoryStores.MessageStatus;
-import org.backend.core.template.entity.Template;
+import org.backend.billing.message.entity.AttemptEntity;
+import org.backend.billing.message.entity.Channel;
+import org.backend.billing.message.entity.DedupeEntity;
+import org.backend.billing.message.entity.MessageConfigEntity;
+import org.backend.billing.message.entity.MessageEntity;
+import org.backend.billing.message.entity.MessageStatus;
+import org.backend.billing.message.repository.AttemptRepository;
+import org.backend.billing.message.repository.DedupeRepository;
+import org.backend.billing.message.repository.MessageConfigRepository;
+import org.backend.billing.message.repository.MessageRepository;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class MessageService {
 
-    private final InMemoryStores stores;
+    private final MessageRepository messageRepository;
+    private final AttemptRepository attemptRepository;
+    private final DedupeRepository dedupeRepository;
+    private final MessageConfigRepository configRepository;
+
     private final TimeService timeService;
     private final TemplateService templateService;
 
-    public MessageService(InMemoryStores stores, TimeService timeService, TemplateService templateService) {
-        this.stores = stores;
+    public MessageService(
+            MessageRepository messageRepository,
+            AttemptRepository attemptRepository,
+            DedupeRepository dedupeRepository,
+            TimeService timeService,
+            TemplateService templateService,
+            MessageConfigRepository configRepository
+    ) {
+        this.messageRepository = messageRepository;
+        this.attemptRepository = attemptRepository;
+        this.dedupeRepository = dedupeRepository;
         this.timeService = timeService;
         this.templateService = templateService;
+        this.configRepository = configRepository;
     }
 
-    // sms mock 발송
+    // =========================
+    // Mock 발송
+    // =========================
+    @Transactional
     public Map<String, Object> sendSmsMock(SendPhoneRequest req) {
         dedupe(req.clientRequestId());
-        Message m = newMessage(null, Channel.SMS, req.phone(), null, Map.of(), null, req.content(), null);
-        stores.messages.put(m.id, m);
-        asyncSend(m.id, false);
-        return Map.of("messageId", m.id, "status", m.status.name());
+
+        MessageEntity m = newMessage(
+                null, Channel.SMS, req.phone(),
+                null, Map.of(), null, req.content(), null
+        );
+        m = messageRepository.save(m);
+
+        sendWithRetry(m.getId(), false);
+        return Map.of("messageId", m.getId(), "status", m.getStatus().name());
+    }
+    
+    @Transactional
+    public Map<String, Object> sendByType(String type, MessageSendRequest req) {
+        String ch = type.toUpperCase();
+        MessageSendRequest fixed = new MessageSendRequest(
+                req.userId(), ch, req.destination(), req.templateId(), req.variables(), req.scheduledAt()
+        );
+        return createSend(fixed);
+    }
+    
+    @Transactional
+    public Map<String, Object> emailErrorTest(SendEmailRequest req) {
+        return sendEmailMock(req); // 어차피 sendWithRetry에서 1% 실패 확률이 반영됨
+    }
+    
+    @Transactional
+    public Map<String, Object> flushDndQueue() {
+        if (timeService.isDndNow( /* userId가 없으면 전체 flush는 애매 */ null )) {
+            // 이 구조면 전체 유저 DND 체크가 불가함
+        }
+        int moved = 0;
+        var queued = messageRepository.findByStatusOrderByCreatedAtAsc(MessageStatus.QUEUED);
+        for (MessageEntity m : queued) {
+            Long userId = m.getUserId();
+            if (userId != null && timeService.isDndNow(userId)) continue;
+            sendWithRetry(m.getId(), m.getChannel() == Channel.EMAIL);
+            moved++;
+        }
+        long left = messageRepository.countByStatus(MessageStatus.QUEUED);
+        return Map.of("flushed", moved, "queuedLeft", left);
     }
 
-    // email mock 발송
+    @Transactional
     public Map<String, Object> sendEmailMock(SendEmailRequest req) {
         dedupe(req.clientRequestId());
-        Message m = newMessage(null, Channel.EMAIL, req.email(), null, Map.of(), req.subject(), req.content(), null);
-        stores.messages.put(m.id, m);
-        asyncSend(m.id, true);
-        return Map.of("messageId", m.id, "status", m.status.name());
+
+        MessageEntity m = newMessage(
+                null, Channel.EMAIL, req.email(),
+                null, Map.of(), req.subject(), req.content(), null
+        );
+        m = messageRepository.save(m);
+
+        sendWithRetry(m.getId(), true);
+        return Map.of("messageId", m.getId(), "status", m.getStatus().name());
     }
 
-    // 발송 요청 생성 (즉시 or 예약)
+    // =========================
+    // 메시지 생성
+    // =========================
+    @Transactional
     public Map<String, Object> createSend(MessageSendRequest req) {
         Channel ch = Channel.valueOf(req.channel().toUpperCase());
 
         String subject = null;
-        String content = null;
+        String content;
 
         if (req.templateId() != null) {
-            var preview = templateService.preview(new TemplatePreviewRequest(req.templateId(), req.variables()));
+            var preview = templateService.preview(
+                    new TemplatePreviewRequest(req.templateId(), req.variables())
+            );
             subject = preview.get("subject");
             content = preview.get("body");
         } else {
             content = req.variables() != null ? req.variables().toString() : "";
         }
 
-        Message m = newMessage(req.userId(), ch, req.destination(), req.templateId(),
+        MessageEntity m = newMessage(
+                req.userId(),
+                ch,
+                req.destination(),
+                req.templateId(),
                 req.variables() == null ? Map.of() : req.variables(),
-                subject, content, req.scheduledAt());
-
-        stores.messages.put(m.id, m);
+                subject,
+                content,
+                req.scheduledAt()
+        );
 
         if (req.scheduledAt() != null) {
-            schedule(m.id, req.scheduledAt());
-            m.status = MessageStatus.SCHEDULED;
-            touch(m);
-        } else {
-            asyncSend(m.id, ch == Channel.EMAIL);
+            m.setStatus(MessageStatus.SCHEDULED);
         }
 
-        return Map.of("messageId", m.id, "status", m.status.name());
+        m = messageRepository.save(m);
+
+        if (req.scheduledAt() == null) {
+            sendWithRetry(m.getId(), ch == Channel.EMAIL);
+        }
+
+        return Map.of("messageId", m.getId(), "status", m.getStatus().name());
     }
 
-    // 사용자 상태 조회(명세 충돌 회피용)
+    // =========================
+    // 조회
+    // =========================
+    @Transactional(readOnly = true)
     public Map<String, Object> getUserStatus(Long userId) {
-        long total = stores.messages.values().stream().filter(x -> Objects.equals(x.userId, userId)).count();
-        long success = stores.messages.values().stream().filter(x -> Objects.equals(x.userId, userId) && x.status == MessageStatus.SUCCESS).count();
-        long fail = stores.messages.values().stream().filter(x -> Objects.equals(x.userId, userId) && x.status == MessageStatus.FAIL).count();
-        long queued = stores.messages.values().stream().filter(x -> Objects.equals(x.userId, userId) && x.status == MessageStatus.QUEUED).count();
-        return Map.of("userId", userId, "total", total, "success", success, "fail", fail, "queued", queued);
+        return Map.of(
+                "userId", userId,
+                "total", messageRepository.countByUserId(userId),
+                "success", messageRepository.countByUserIdAndStatus(userId, MessageStatus.SUCCESS),
+                "fail", messageRepository.countByUserIdAndStatus(userId, MessageStatus.FAIL),
+                "queued", messageRepository.countByUserIdAndStatus(userId, MessageStatus.QUEUED)
+        );
     }
 
+    @Transactional(readOnly = true)
     public List<Map<String, Object>> list() {
-        return stores.messages.values().stream()
-                .sorted(Comparator.comparing(x -> x.createdAt))
+        return messageRepository.findAll().stream()
+                .sorted(Comparator.comparing(MessageEntity::getCreatedAt))
                 .map(this::toMap)
                 .toList();
     }
 
+    @Transactional(readOnly = true)
     public Map<String, Object> getMessage(Long messageId) {
-        Message m = stores.messages.get(messageId);
-        if (m == null) throw new ApiException(ErrorCode.NOT_FOUND, "message not found: " + messageId);
+        MessageEntity m = messageRepository.findById(messageId)
+                .orElseThrow(() -> new ApiException(
+                        ErrorCode.NOT_FOUND, "message not found: " + messageId
+                ));
         return toMap(m);
     }
 
+    // =========================
+    // 취소
+    // =========================
+    @Transactional
     public Map<String, Object> cancel(Long messageId) {
-        Message m = stores.messages.get(messageId);
-        if (m == null) throw new ApiException(ErrorCode.NOT_FOUND, "message not found: " + messageId);
+        MessageEntity m = messageRepository.findById(messageId)
+                .orElseThrow(() -> new ApiException(
+                        ErrorCode.NOT_FOUND, "message not found: " + messageId
+                ));
 
-        if (m.status == MessageStatus.SUCCESS || m.status == MessageStatus.FAIL) {
-            throw new ApiException(ErrorCode.CONFLICT, "already finished: " + m.status);
+        if (m.getStatus() == MessageStatus.SUCCESS || m.getStatus() == MessageStatus.FAIL) {
+            throw new ApiException(
+                    ErrorCode.CONFLICT, "already finished: " + m.getStatus()
+            );
         }
 
-        m.status = MessageStatus.CANCELLED;
-        touch(m);
-        return Map.of("messageId", m.id, "status", m.status.name());
+        m.setStatus(MessageStatus.CANCELLED);
+        return Map.of("messageId", m.getId(), "status", m.getStatus().name());
     }
 
+    // =========================
+    // Attempt 이력
+    // =========================
+    @Transactional(readOnly = true)
     public List<Map<String, Object>> history() {
-        return stores.attempts.stream()
-            .map(a -> Map.<String, Object>of(
-                "attemptId", a.id(),
-                "messageId", a.messageId(),
-                "attemptNo", a.attemptNo(),
-                "status", a.status(),
-                "provider", a.provider(),
-                "httpStatus", a.httpStatus(),
-                "createdAt", a.createdAt().toString()
-            ))
-            .toList();
+        return attemptRepository.findAllByOrderByCreatedAtAsc().stream()
+                .map(a -> Map.<String, Object>of(
+                        "attemptId", a.getId(),
+                        "messageId", a.getMessage().getId(),
+                        "attemptNo", a.getAttemptNo(),
+                        "status", a.getStatus(),
+                        "provider", a.getProvider(),
+                        "httpStatus", a.getHttpStatus(),
+                        "createdAt", a.getCreatedAt().toString()
+                ))
+                .toList();
     }
 
-
-
+    // =========================
+    // 실패 / 예약
+    // =========================
+    @Transactional(readOnly = true)
     public List<Map<String, Object>> failures() {
-        return stores.messages.values().stream()
-                .filter(m -> m.status == MessageStatus.FAIL)
+        return messageRepository.findAll().stream()
+                .filter(m -> m.getStatus() == MessageStatus.FAIL)
                 .map(this::toMap)
                 .toList();
     }
 
-    // 예약 발송 목록
+    @Transactional(readOnly = true)
     public List<Map<String, Object>> scheduledList() {
-        return stores.messages.values().stream()
-                .filter(m -> m.status == MessageStatus.SCHEDULED)
+        return messageRepository
+                .findByStatusOrderByCreatedAtAsc(MessageStatus.SCHEDULED)
+                .stream()
                 .map(this::toMap)
                 .toList();
     }
 
-    // 금지시간 큐 flush
-    public Map<String, Object> flushDndQueue() {
+    // =========================
+    // 대체 발송
+    // =========================
+    @Transactional
+    public Map<String, Object> resend(ResendRequest req) {
+        MessageEntity origin = messageRepository.findById(req.messageId())
+                .orElseThrow(() -> new ApiException(
+                        ErrorCode.NOT_FOUND, "message not found: " + req.messageId()
+                ));
+
+        if (origin.getChannel() != Channel.EMAIL)
+            throw new ApiException(ErrorCode.BAD_REQUEST, "origin is not EMAIL");
+        if (origin.getStatus() != MessageStatus.FAIL)
+            throw new ApiException(ErrorCode.CONFLICT, "origin status is not FAIL");
+
+        MessageEntity sms = newMessage(
+                origin.getUserId(),
+                Channel.SMS,
+                req.fallbackPhone(),
+                origin.getTemplateId(),
+                origin.getVariables(),
+                null,
+                "[대체발송] " + origin.getContent(),
+                null
+        );
+
+        sms = messageRepository.save(sms);
+        sendWithRetry(sms.getId(), false);
+
+        return Map.of(
+                "fallbackMessageId", sms.getId(),
+                "status", sms.getStatus().name()
+        );
+    }
+
+    // =========================
+    // 유저별 QUEUED 조회/flush
+    // =========================
+    @Transactional(readOnly = true)
+    public Map<String, Object> queueStatusByUser(Long userId) {
+        long queued = messageRepository.countByUserIdAndStatus(userId, MessageStatus.QUEUED);
+        return Map.of("userId", userId, "queuedCount", queued);
+    }
+
+    @Transactional
+    public Map<String, Object> flushQueuedByUser(Long userId) {
+        if (timeService.isDndNow(userId)) {
+            long left = messageRepository.countByUserIdAndStatus(userId, MessageStatus.QUEUED);
+            return Map.of(
+                    "userId", userId,
+                    "flushed", 0,
+                    "queuedLeft", left,
+                    "message", "DND is active"
+            );
+        }
+
         int moved = 0;
-        while (true) {
-            Long id = stores.dndQueue.poll();
-            if (id == null) break;
-            Message m = stores.messages.get(id);
-            if (m == null) continue;
-            if (m.status != MessageStatus.QUEUED) continue;
-            asyncSend(m.id, m.channel == Channel.EMAIL);
+        var queued = messageRepository
+                .findByUserIdAndStatusOrderByCreatedAtAsc(userId, MessageStatus.QUEUED);
+
+        for (MessageEntity m : queued) {
+            if (m.getUserId() != null && timeService.isDndNow(m.getUserId())) continue;
+            sendWithRetry(m.getId(), m.getChannel() == Channel.EMAIL);
             moved++;
         }
-        return Map.of("flushed", moved, "queuedLeft", stores.dndQueue.size());
+
+        long left = messageRepository.countByUserIdAndStatus(userId, MessageStatus.QUEUED);
+        return Map.of("userId", userId, "flushed", moved, "queuedLeft", left);
     }
 
-    // 이메일 실패시 SMS 대체 발송
-    public Map<String, Object> resend(ResendRequest req) {
-        Message origin = stores.messages.get(req.messageId());
-        if (origin == null) throw new ApiException(ErrorCode.NOT_FOUND, "message not found: " + req.messageId());
-        if (origin.channel != Channel.EMAIL) throw new ApiException(ErrorCode.BAD_REQUEST, "origin is not EMAIL");
-        if (origin.status != MessageStatus.FAIL) throw new ApiException(ErrorCode.CONFLICT, "origin status is not FAIL");
+    // =========================
+    // 스케줄러
+    // =========================
+    @Scheduled(fixedDelay = 5000)
+    @Transactional
+    public void runScheduledMessages() {
+        var due = messageRepository
+                .findByStatusAndScheduledAtLessThanEqualOrderByScheduledAtAsc(
+                        MessageStatus.SCHEDULED, LocalDateTime.now()
+                );
 
-        Message sms = newMessage(origin.userId, Channel.SMS, req.fallbackPhone(), origin.templateId, origin.variables,
-                null, "[대체발송] " + origin.content, null);
-
-        stores.messages.put(sms.id, sms);
-        asyncSend(sms.id, false);
-
-        return Map.of("fallbackMessageId", sms.id, "status", sms.status.name());
+        for (MessageEntity m : due) {
+            sendWithRetry(m.getId(), m.getChannel() == Channel.EMAIL);
+        }
     }
 
-    // /messages/send/{type}
-    public Map<String, Object> sendByType(String type, MessageSendRequest req) {
-        String ch = type.toUpperCase();
-        MessageSendRequest fixed = new MessageSendRequest(req.userId(), ch, req.destination(), req.templateId(), req.variables(), req.scheduledAt());
-        return createSend(fixed);
+    @Scheduled(fixedDelay = 5000)
+    @Transactional
+    public void flushQueued() {
+        var queued = messageRepository
+                .findByStatusOrderByCreatedAtAsc(MessageStatus.QUEUED);
+
+        for (MessageEntity m : queued) {
+            Long userId = m.getUserId();
+            if (userId != null && timeService.isDndNow(userId)) continue;
+            sendWithRetry(m.getId(), m.getChannel() == Channel.EMAIL);
+        }
     }
 
-    // /messages/error (이메일 1% 실패 테스트)
-    public Map<String, Object> emailErrorTest(SendEmailRequest req) {
-        dedupe(req.clientRequestId());
-        Message m = newMessage(null, Channel.EMAIL, req.email(), null, Map.of(), req.subject(), req.content(), null);
-        stores.messages.put(m.id, m);
-        asyncSend(m.id, true); // failRate는 retryPolicy.emailFailRate 사용
-        return Map.of("messageId", m.id, "status", m.status.name());
-    }
+    // =========================
+    // 핵심 발송 로직
+    // =========================
+    @Transactional
+    public void sendWithRetry(Long messageId, boolean isEmail) {
+        MessageEntity m = messageRepository.findById(messageId).orElse(null);
+        if (m == null || m.getStatus() == MessageStatus.CANCELLED) return;
 
-    // ====== INTERNAL ======
-
-    private void schedule(Long messageId, LocalDateTime when) {
-        long delayMs = Math.max(0, Duration.between(LocalDateTime.now(), when).toMillis());
-        stores.scheduler.schedule(() -> asyncSend(messageId, true), delayMs, TimeUnit.MILLISECONDS);
-    }
-
-    private void asyncSend(Long messageId, boolean isEmail) {
-        stores.asyncExecutor.submit(() -> sendWithRetry(messageId, isEmail));
-    }
-
-    private void sendWithRetry(Long messageId, boolean isEmail) {
-        Message m = stores.messages.get(messageId);
-        if (m == null) return;
-        if (m.status == MessageStatus.CANCELLED) return;
-
-        // 금지시간이면 큐로
-        if (timeService.isDndNow()) {
-            m.status = MessageStatus.QUEUED;
-            touch(m);
-            stores.dndQueue.add(m.id);
+        if (m.getUserId() != null && timeService.isDndNow(m.getUserId())) {
+            m.setStatus(MessageStatus.QUEUED);
             return;
         }
 
-        m.status = MessageStatus.SENDING;
-        touch(m);
+        m.setStatus(MessageStatus.SENDING);
 
-        var policy = stores.retryPolicy;
-        long delay = policy.baseDelayMillis;
+        // ✅ DB에서 RetryPolicy 읽기 (없으면 defaultRow() 자동 생성)
+        MessageConfigEntity cfg = getOrCreateConfig();
 
-        for (int attemptNo = 1; attemptNo <= policy.maxAttempts; attemptNo++) {
-            if (m.status == MessageStatus.CANCELLED) return;
+        int maxAttempts = cfg.getMaxAttempts();
+        long delay = cfg.getBaseDelayMillis();
+        double backoff = cfg.getBackoffMultiplier();
+        double emailFailRate = cfg.getEmailFailRate();
 
-            recordAttempt(m.id, attemptNo, "ATTEMPTING", providerOf(m.channel), 0);
-
-            // 1초 딜레이(요구사항 반영)
+        for (int attemptNo = 1; attemptNo <= maxAttempts; attemptNo++) {
+            recordAttempt(m, attemptNo, "ATTEMPTING", providerOf(m.getChannel()), 0);
             sleep(1000);
 
-            boolean ok = simulateProvider(isEmail, policy.emailFailRate);
-
+            boolean ok = simulateProvider(isEmail, emailFailRate);
             if (ok) {
-                recordAttempt(m.id, attemptNo, "SUCCESS", providerOf(m.channel), 200);
-                m.status = MessageStatus.SUCCESS;
-                touch(m);
+                recordAttempt(m, attemptNo, "SUCCESS", providerOf(m.getChannel()), 200);
+                m.setStatus(MessageStatus.SUCCESS);
                 return;
-            } else {
-                recordAttempt(m.id, attemptNo, "FAIL", providerOf(m.channel), 500);
-                if (attemptNo == policy.maxAttempts) {
-                    m.status = MessageStatus.FAIL;
-                    touch(m);
-                    return;
-                }
-                sleep(delay);
-                delay = (long) (delay * policy.backoffMultiplier);
             }
+
+            recordAttempt(m, attemptNo, "FAIL", providerOf(m.getChannel()), 500);
+            if (attemptNo == maxAttempts) {
+                m.setStatus(MessageStatus.FAIL);
+                return;
+            }
+
+            sleep(delay);
+            delay = (long) (delay * backoff);
         }
     }
 
+    // =========================
+    // 내부 헬퍼
+    // =========================
+    private MessageConfigEntity getOrCreateConfig() {
+        return configRepository.findById(1L)
+                .orElseGet(() -> configRepository.save(MessageConfigEntity.defaultRow()));
+    }
+
+    private void recordAttempt(MessageEntity m, int attemptNo,
+                               String status, String provider, int httpStatus) {
+        AttemptEntity a = new AttemptEntity();
+        a.setMessage(m);
+        a.setAttemptNo(attemptNo);
+        a.setStatus(status);
+        a.setProvider(provider);
+        a.setProviderMessageId("prov-" + UUID.randomUUID());
+        a.setHttpStatus(httpStatus);
+        attemptRepository.save(a);
+    }
+
+    private MessageEntity newMessage(
+            Long userId,
+            Channel ch,
+            String dest,
+            Long templateId,
+            Map<String, String> vars,
+            String subject,
+            String content,
+            LocalDateTime scheduledAt
+    ) {
+        MessageEntity m = new MessageEntity();
+        m.setUserId(userId);
+        m.setChannel(ch);
+        m.setDestination(dest);
+        m.setTemplateId(templateId);
+        m.setVariables(vars == null ? Map.of() : vars);
+        m.setSubject(subject);
+        m.setContent(content);
+        m.setStatus(MessageStatus.REQUESTED);
+        m.setScheduledAt(scheduledAt);
+        return m;
+    }
+
+    private void dedupe(String clientRequestId) {
+        if (clientRequestId == null || clientRequestId.isBlank()) return;
+        if (dedupeRepository.existsByClientRequestId(clientRequestId)) {
+            throw new ApiException(
+                    ErrorCode.CONFLICT, "duplicate request: " + clientRequestId
+            );
+        }
+        dedupeRepository.save(new DedupeEntity(clientRequestId, null));
+    }
+
     private boolean simulateProvider(boolean isEmail, double emailFailRate) {
-        // emailFailRate (ex 0.01) 실패 확률
-        if (!isEmail) return true; // SMS/PUSH는 mock에선 성공 처리
-        return Math.random() >= emailFailRate;
+        return !isEmail || Math.random() >= emailFailRate;
     }
 
     private String providerOf(Channel ch) {
@@ -271,57 +458,21 @@ public class MessageService {
         };
     }
 
-    private void recordAttempt(Long messageId, int attemptNo, String status, String provider, int httpStatus) {
-        long id = stores.attemptSeq.incrementAndGet();
-        stores.attempts.add(new Attempt(
-                id, messageId, attemptNo, status, provider,
-                "prov-" + UUID.randomUUID(), httpStatus, LocalDateTime.now()
-        ));
-    }
-
-    private Message newMessage(Long userId, Channel ch, String dest, Long templateId,
-                               Map<String, String> vars, String subject, String content, LocalDateTime scheduledAt) {
-        long id = stores.messageSeq.incrementAndGet();
-        Message m = new Message(id);
-        m.userId = userId;
-        m.channel = ch;
-        m.destination = dest;
-        m.templateId = templateId;
-        m.variables = vars;
-        m.subject = subject;
-        m.content = content;
-        m.status = MessageStatus.REQUESTED;
-        m.scheduledAt = scheduledAt;
-        m.createdAt = LocalDateTime.now();
-        m.updatedAt = m.createdAt;
-        return m;
-    }
-
-    private void touch(Message m) {
-        m.updatedAt = LocalDateTime.now();
-    }
-
     private void sleep(long ms) {
         try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
     }
 
-    private void dedupe(String clientRequestId) {
-        if (clientRequestId == null || clientRequestId.isBlank()) return;
-        Long prev = stores.dedupe.putIfAbsent(clientRequestId, -1L);
-        if (prev != null) throw new ApiException(ErrorCode.CONFLICT, "duplicate request: " + clientRequestId);
-    }
-
-    private Map<String, Object> toMap(Message m) {
+    private Map<String, Object> toMap(MessageEntity m) {
         return Map.of(
-                "id", m.id,
-                "userId", m.userId,
-                "channel", m.channel.name(),
-                "destination", m.destination,
-                "templateId", m.templateId,
-                "status", m.status.name(),
-                "scheduledAt", m.scheduledAt == null ? null : m.scheduledAt.toString(),
-                "createdAt", m.createdAt.toString(),
-                "updatedAt", m.updatedAt.toString()
+                "id", m.getId(),
+                "userId", m.getUserId(),
+                "channel", m.getChannel().name(),
+                "destination", m.getDestination(),
+                "templateId", m.getTemplateId(),
+                "status", m.getStatus().name(),
+                "scheduledAt", m.getScheduledAt() == null ? null : m.getScheduledAt().toString(),
+                "createdAt", m.getCreatedAt().toString(),
+                "updatedAt", m.getUpdatedAt().toString()
         );
     }
 }

@@ -4,61 +4,81 @@ import java.time.LocalTime;
 import java.util.Map;
 
 import org.backend.billing.message.dto.request.TimeUpdateRequest;
+import org.backend.billing.message.entity.UserDndConfigEntity;
+import org.backend.billing.message.repository.UserDndConfigRepository;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class TimeService {
 
-    private final InMemoryStores stores;
+    private final UserDndConfigRepository dndRepository;
 
-    public TimeService(InMemoryStores stores) {
-        this.stores = stores;
+    public TimeService(UserDndConfigRepository dndRepository) {
+        this.dndRepository = dndRepository;
     }
 
-    // 1) 금지시간 조회
-    public Map<String, Object> get() {
+    // ✅ 읽기 전용: 없으면 "생성하지 않고" default를 메모리로만 만들어 반환
+    private UserDndConfigEntity getOrDefault(Long userId) {
+        return dndRepository.findByUserId(userId)
+                .orElseGet(() -> UserDndConfigEntity.defaultFor(userId));
+    }
+
+    // ✅ 쓰기용: 없으면 DB에 생성
+    private UserDndConfigEntity getOrCreate(Long userId) {
+        return dndRepository.findByUserId(userId)
+                .orElseGet(() -> dndRepository.save(UserDndConfigEntity.defaultFor(userId)));
+    }
+
+    // 조회
+    @Transactional(readOnly = true)
+    public Map<String, Object> get(Long userId) {
+        var c = getOrDefault(userId);
         return Map.of(
-                "enabled", stores.dndConfig.enabled,               // ✅ 추가
-                "startTime", stores.dndConfig.start.toString(),
-                "endTime", stores.dndConfig.end.toString(),
-                "updatedAt", stores.dndConfig.updatedAt.toString(),
-                "dndNow", isDndNow()
+                "userId", userId,
+                "enabled", c.isEnabled(),
+                "startTime", c.getStartTime().toString(),
+                "endTime", c.getEndTime().toString(),
+                "updatedAt", c.getUpdatedAt().toString(),
+                "dndNow", isDndNow(userId)
         );
     }
 
-    // 2) 금지시간 설정(초기세팅/업데이트)
-    // - 기존 TimeUpdateRequest 유지 + enabled도 받도록 권장
-    public Map<String, Object> update(TimeUpdateRequest req) {
-        // enabled가 req에 없다면: 아래 줄은 지워도 됨(그 대신 enable/disable 메서드로만 제어)
-        if (req.enabled() != null) {
-            stores.dndConfig.enabled = req.enabled();
-        }
+    // 업데이트 (없으면 생성 후 업데이트)
+    @Transactional
+    public Map<String, Object> update(Long userId, TimeUpdateRequest req) {
+        var c = getOrCreate(userId);
 
-        stores.dndConfig.start = LocalTime.parse(req.startTime());
-        stores.dndConfig.end = LocalTime.parse(req.endTime());
-        stores.dndConfig.updatedAt = java.time.LocalDateTime.now();
-        return get();
+        if (req.enabled() != null) c.setEnabled(req.enabled());
+        c.setStartTime(LocalTime.parse(req.startTime()));
+        c.setEndTime(LocalTime.parse(req.endTime()));
+
+        // dirty checking 업데이트
+        return get(userId);
     }
 
-    // 금지시간 ON/OFF만 별도로 제어(컨트롤러에서 쓰기 좋음)
-    public Map<String, Object> enable() {
-        stores.dndConfig.enabled = true;
-        stores.dndConfig.updatedAt = java.time.LocalDateTime.now();
-        return get();
+    @Transactional
+    public Map<String, Object> enable(Long userId) {
+        var c = getOrCreate(userId);
+        c.setEnabled(true);
+        return get(userId);
     }
 
-    public Map<String, Object> disable() {
-        stores.dndConfig.enabled = false;
-        stores.dndConfig.updatedAt = java.time.LocalDateTime.now();
-        return get();
+    @Transactional
+    public Map<String, Object> disable(Long userId) {
+        var c = getOrCreate(userId);
+        c.setEnabled(false);
+        return get(userId);
     }
 
-    public boolean isDndNow() {
-        if (!stores.dndConfig.enabled) return false; // ✅ 추가
+    @Transactional(readOnly = true)
+    public boolean isDndNow(Long userId) {
+        var c = getOrDefault(userId);
+        if (!c.isEnabled()) return false;
 
         LocalTime now = LocalTime.now();
-        LocalTime start = stores.dndConfig.start;
-        LocalTime end = stores.dndConfig.end;
+        LocalTime start = c.getStartTime();
+        LocalTime end = c.getEndTime();
 
         // 22:00~08:00 같이 자정 걸치는 케이스 처리
         if (start.isBefore(end)) {
@@ -66,10 +86,5 @@ public class TimeService {
         } else {
             return !now.isBefore(start) || now.isBefore(end);
         }
-    }
-
-    // 3) 금지시간 보류 큐 상태 조회
-    public Map<String, Object> queueStatus() {
-        return Map.of("queuedCount", stores.dndQueue.size());
     }
 }
