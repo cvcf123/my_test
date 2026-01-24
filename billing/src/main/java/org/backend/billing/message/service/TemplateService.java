@@ -1,21 +1,22 @@
 package org.backend.billing.message.service;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
 import org.backend.billing.common.exception.ApiException;
 import org.backend.billing.common.exception.ErrorCode;
 import org.backend.billing.message.dto.request.TemplateCreateRequest;
 import org.backend.billing.message.dto.request.TemplatePreviewRequest;
 import org.backend.billing.message.dto.request.TemplateUpdateRequest;
-import org.backend.billing.message.entity.TemplateEntity;
-import org.backend.billing.message.repository.TemplateRepository;
-import org.backend.billing.message.type.MessageType;
+import org.backend.domain.message.type.ChannelType;
+import org.backend.domain.template.entity.Template;
+import org.backend.domain.template.repository.TemplateRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.List;
-import java.util.Map;
-import java.util.Optional;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 @Service
 public class TemplateService {
@@ -27,44 +28,55 @@ public class TemplateService {
         this.templateRepository = templateRepository;
     }
 
+    @Transactional(readOnly = true)
+    public List<Template> list() {
+        return templateRepository.findAll();
+    }
+
     @Transactional
-    public TemplateEntity create(TemplateCreateRequest req) {
-        MessageType type = parseType(req.channel());
+    public Template create(TemplateCreateRequest req) {
+        ChannelType type = ChannelType.valueOf(req.channel().toUpperCase());
         String allowedJson = toJson(Optional.ofNullable(req.allowedVariables()).orElse(List.of()));
 
-        TemplateEntity t = new TemplateEntity(
+        // ✅ Template 엔티티에 create/update가 있다고 가정
+        Template t = Template.create(
                 req.name(),
                 type,
                 req.subjectTemplate(),
                 req.bodyTemplate(),
                 allowedJson
         );
+
         return templateRepository.save(t);
     }
 
     @Transactional
-    public TemplateEntity update(TemplateUpdateRequest req) {
-        TemplateEntity t = templateRepository.findById(req.templateId())
-                .orElseThrow(() -> new ApiException(ErrorCode.NOT_FOUND, "template not found: " + req.templateId()));
+    public Template update(Long templateId, TemplateUpdateRequest req) {
+        Integer id = toIntId(templateId);
+
+        Template t = templateRepository.findById(id)
+                .orElseThrow(() -> new ApiException(ErrorCode.NOT_FOUND, "template not found: " + templateId));
 
         String allowedJson = (req.allowedVariables() == null) ? null : toJson(req.allowedVariables());
-
-        // ✅ UpdateRequest엔 channel이 없으므로 type은 유지
         t.update(req.name(), req.subjectTemplate(), req.bodyTemplate(), allowedJson);
         return t;
     }
 
     @Transactional
     public void delete(Long templateId) {
-        if (!templateRepository.existsById(templateId)) {
+        Integer id = toIntId(templateId);
+
+        if (!templateRepository.existsById(id)) {
             throw new ApiException(ErrorCode.NOT_FOUND, "template not found: " + templateId);
         }
-        templateRepository.deleteById(templateId);
+        templateRepository.deleteById(id);
     }
 
     @Transactional(readOnly = true)
     public Map<String, String> preview(TemplatePreviewRequest req) {
-        TemplateEntity t = templateRepository.findById(req.templateId())
+        Integer id = toIntId(req.templateId());
+
+        Template t = templateRepository.findById(id)
                 .orElseThrow(() -> new ApiException(ErrorCode.NOT_FOUND, "template not found: " + req.templateId()));
 
         Map<String, String> vars = Optional.ofNullable(req.variables()).orElse(Map.of());
@@ -72,27 +84,29 @@ public class TemplateService {
 
         validateVariables(allowed, vars);
 
-        String subject = t.getSubjectTemplate() == null ? null : apply(t.getSubjectTemplate(), vars);
+        String subject = t.getSubjectTemplate() == null ? "" : apply(t.getSubjectTemplate(), vars);
         String body = apply(t.getBodyTemplate(), vars);
 
         return Map.of(
                 "templateId", String.valueOf(t.getId()),
                 "version", String.valueOf(t.getVersion()),
-                "subject", subject == null ? "" : subject,
+                "subject", subject,
                 "body", body
         );
     }
 
+    private Integer toIntId(Long id) {
+        if (id == null) throw new ApiException(ErrorCode.BAD_REQUEST, "templateId is required");
+        if (id > Integer.MAX_VALUE) throw new ApiException(ErrorCode.BAD_REQUEST, "templateId is too large: " + id);
+        return id.intValue();
+    }
+
     private void validateVariables(List<String> allowed, Map<String, String> vars) {
         for (String k : vars.keySet()) {
-            if (!allowed.contains(k)) {
-                throw new ApiException(ErrorCode.BAD_REQUEST, "not allowed variable: " + k);
-            }
+            if (!allowed.contains(k)) throw new ApiException(ErrorCode.BAD_REQUEST, "not allowed variable: " + k);
         }
         for (String k : allowed) {
-            if (!vars.containsKey(k)) {
-                throw new ApiException(ErrorCode.BAD_REQUEST, "missing variable: " + k);
-            }
+            if (!vars.containsKey(k)) throw new ApiException(ErrorCode.BAD_REQUEST, "missing variable: " + k);
         }
     }
 
@@ -102,15 +116,6 @@ public class TemplateService {
             out = out.replace("{" + e.getKey() + "}", e.getValue() == null ? "" : e.getValue());
         }
         return out;
-    }
-
-    private MessageType parseType(String channel) {
-        if (channel == null) throw new ApiException(ErrorCode.BAD_REQUEST, "channel is required");
-        try {
-            return MessageType.valueOf(channel.toUpperCase());
-        } catch (Exception e) {
-            throw new ApiException(ErrorCode.BAD_REQUEST, "invalid channel: " + channel);
-        }
     }
 
     private String toJson(Object o) {

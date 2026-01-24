@@ -1,10 +1,21 @@
 package org.backend.billing.message.dto.response;
 
-import java.util.List;
+import org.backend.domain.template.entity.Template;
 
 public record TemplateResponse(
-		Long templateId,
-	    String name,
-	    String content,
-	    String channel
-) {}
+        Long id,
+        String name,
+        String channel,
+        int version,
+        String updatedAt
+) {
+    public static TemplateResponse from(Template t) {
+        return new TemplateResponse(
+                t.getId(),
+                t.getName(),
+                t.getChannelType().name(),
+                t.getVersion(),
+                t.getUpdatedAt() == null ? null : t.getUpdatedAt().toString()
+        );
+    }
+}
