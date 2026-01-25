@@ -56,10 +56,6 @@ public class Message extends BaseEntity {
     @Column(nullable = false, length = 255, name = "correlation_id")
     private String correlationId;
 
-    // ✅ ADDED: 프론트 목록의 "To" 표시용
-    @Column(nullable = true, length = 255, name = "destination")
-    private String destination;
-
     @Builder.Default
     @Column(nullable = false, name = "retry_count")
     private Integer retryCount = 0;

@@ -76,7 +76,6 @@ public class MessageService {
                 .status(MessageStatus.PENDING)
                 .dedupKey(dedupKey)
                 .correlationId(UUID.randomUUID().toString())
-                .destination(req.email())
                 .retryCount(0)
                 .maxRetry(1)
                 .availableAt(LocalDateTime.now())
@@ -114,7 +113,6 @@ public class MessageService {
                 .status(MessageStatus.PENDING)
                 .dedupKey(dedupKey)
                 .correlationId(UUID.randomUUID().toString())
-                .destination(req.phone())
                 .retryCount(0)
                 .maxRetry(1)
                 .availableAt(LocalDateTime.now())
@@ -156,7 +154,7 @@ public class MessageService {
         } else {
             base = messageRepository.findTop200ByOrderByCreatedAtDesc();
         }
-
+/*
         if (notBlank(q)) {
             base = base.stream()
                     .filter(m ->
@@ -165,6 +163,7 @@ public class MessageService {
                     )
                     .toList();
         }
+        */
 
         return base.stream().map(this::toListRow).toList();
     }
@@ -184,7 +183,6 @@ public class MessageService {
         out.put("status", uiStatus(m.getStatus()));
         out.put("channel", m.getChannelType().name());
         out.put("provider", providerOf(m.getChannelType()));
-        out.put("to", m.getDestination());
         out.put("templateId", (m.getTemplate() == null) ? null : m.getTemplate().getId());
         out.put("createdAt", (m.getCreatedAt() == null) ? null : m.getCreatedAt().toString());
 
@@ -303,7 +301,6 @@ public class MessageService {
         row.put("status", uiStatus(m.getStatus()));
         row.put("channel", m.getChannelType().name());
         row.put("provider", providerOf(m.getChannelType()));
-        row.put("to", m.getDestination());
         row.put("templateId", (m.getTemplate() == null) ? null : m.getTemplate().getId());
         row.put("createdAt", (m.getCreatedAt() == null) ? null : m.getCreatedAt().toString());
         return row;
